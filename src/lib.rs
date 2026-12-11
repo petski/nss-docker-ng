@@ -15,6 +15,52 @@ static SUFFIX: &str = ".docker";
 static DOCKER_URI: &str = "unix:///var/run/docker.sock";
 static CONTAINER_SUBDOMAINS_ALLOWED_LABEL: &str =
     ".com.github.petski.nss-docker-ng.container-subdomains-allowed";
+static CONFIG_PATH: &str = "/etc/nss-docker-ng.conf";
+
+/// Runtime configuration, read from `CONFIG_PATH` on every lookup.
+///
+/// The file is optional. When it is missing or unreadable, all options keep their defaults.
+#[derive(Debug, Default, PartialEq)]
+struct Config {
+    /// Also resolve single-label names without the `.docker` suffix (e.g. `my-app`).
+    bare_names: bool,
+}
+
+impl Config {
+    fn load() -> Config {
+        match std::fs::read_to_string(CONFIG_PATH) {
+            Ok(contents) => Config::parse(&contents),
+            Err(_) => Config::default(),
+        }
+    }
+
+    /// Parses `key = value` lines. Empty lines and lines starting with `#` are ignored, as are
+    /// unknown keys and malformed lines.
+    fn parse(contents: &str) -> Config {
+        let mut config = Config::default();
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                debug_eprintln!("Ignoring malformed config line '{}'", line);
+                continue;
+            };
+            match key.trim() {
+                "bare_names" => config.bare_names = is_truthy(value.trim()),
+                _other => {
+                    debug_eprintln!("Ignoring unknown config key '{}'", _other);
+                }
+            }
+        }
+        config
+    }
+}
+
+fn is_truthy(value: &str) -> bool {
+    matches!(value, "true" | "True" | "1")
+}
 
 fn with_suffix(name: &str) -> String {
     format!("{name}{SUFFIX}")
@@ -30,7 +76,8 @@ impl HostHooks for DockerNG {
 
     fn get_host_by_name(name: &str, family: AddressFamily) -> Response<Host> {
         let provider = DefaultDockerUriProvider;
-        get_host_by_name_with_provider(name, family, &provider)
+        let config = Config::load();
+        get_host_by_name_with_provider(name, family, &provider, &config)
     }
 
     fn get_host_by_addr(_: IpAddr) -> Response<Host> {
@@ -55,8 +102,9 @@ async fn get_host_by_name_with_provider(
     query: &str,
     family: AddressFamily,
     provider: &dyn DockerUriProvider,
+    config: &Config,
 ) -> Response<Host> {
-    return match get_host_by_name_with_provider_inner(query, family, provider).await {
+    return match get_host_by_name_with_provider_inner(query, family, provider, config).await {
         Ok(Some(host)) => Response::Success(host),
         Ok(None) => Response::NotFound,
         Err(_e) => {
@@ -70,21 +118,26 @@ async fn get_host_by_name_with_provider_inner(
     query: &str,
     family: AddressFamily,
     provider: &dyn DockerUriProvider,
+    config: &Config,
 ) -> Result<Option<Host>, Box<dyn Error>> {
-    // Check if the query ends with the expected suffix and if the address family is IPv4
-    if !(query.ends_with(SUFFIX)
-        && family == AddressFamily::IPv4 // TODO you no v6? See https://github.com/petski/nss-docker-ng/issues/3
-        && query.len() > SUFFIX.len())
-    {
+    // TODO you no v6? See https://github.com/petski/nss-docker-ng/issues/3
+    if family != AddressFamily::IPv4 {
         return Ok(None);
     }
+
+    // Strip suffix from query. Without the suffix, only single-label names are accepted, and
+    // only when enabled in the config. Names with dots (e.g. "www.example.com") are never ours,
+    // which also keeps the subdomain fallback below limited to names under SUFFIX.
+    let (query_stripped, is_bare) = match query.strip_suffix(SUFFIX) {
+        Some(stripped) if !stripped.is_empty() => (stripped, false),
+        Some(_) => return Ok(None),
+        None if config.bare_names && !query.is_empty() && !query.contains('.') => (query, true),
+        None => return Ok(None),
+    };
 
     // Initialize Docker API client
     let mut docker = Docker::new(provider.get_docker_uri())?;
     docker.adjust_api_version().await?;
-
-    // Strip suffix from query
-    let query_stripped = &query[..query.len() - SUFFIX.len()];
 
     // Fetch container information
     let inspect_result = 'block: {
@@ -247,6 +300,11 @@ async fn get_host_by_name_with_provider_inner(
                 }
             }
 
+            // Answer with the exact name that was asked for, so callers that compare it find it
+            if is_bare && !aliases.iter().any(|alias| alias == query) {
+                aliases.push(query.to_string());
+            }
+
             Ok(Some(Host {
                 name: host_name,
                 addresses: Addresses::V4(vec![ip]),
@@ -327,17 +385,32 @@ mod tests {
         let (_server, _mocks, mock_provider) = init_mocking_features();
 
         assert_eq!(
-            get_host_by_name_with_provider(".foo", AddressFamily::IPv4, &mock_provider),
+            get_host_by_name_with_provider(
+                ".foo",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &Config::default()
+            ),
             Response::NotFound
         );
 
         assert_eq!(
-            get_host_by_name_with_provider("foo.docker", AddressFamily::IPv6, &mock_provider),
+            get_host_by_name_with_provider(
+                "foo.docker",
+                AddressFamily::IPv6,
+                &mock_provider,
+                &Config::default()
+            ),
             Response::NotFound
         );
 
         assert_eq!(
-            get_host_by_name_with_provider(".docker", AddressFamily::IPv4, &mock_provider),
+            get_host_by_name_with_provider(
+                ".docker",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &Config::default()
+            ),
             Response::NotFound
         );
 
@@ -346,6 +419,7 @@ mod tests {
                 "sunny-default-bridge.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Success(Host {
                 name: "sunny-default-bridge.docker".to_string(),
@@ -359,6 +433,7 @@ mod tests {
                 "sunny-default-bridge-container-subdomains-allowed.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Success(Host {
                 name: "sunny-default-bridge-container-subdomains-allowed.docker".to_string(),
@@ -372,6 +447,7 @@ mod tests {
                 "mega.very.sunny-default-bridge-container-subdomains-allowed.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Success(Host {
                 name: "sunny-default-bridge-container-subdomains-allowed.docker".to_string(),
@@ -385,7 +461,12 @@ mod tests {
         );
 
         assert_eq!(
-            get_host_by_name_with_provider("rainy-404.docker", AddressFamily::IPv4, &mock_provider),
+            get_host_by_name_with_provider(
+                "rainy-404.docker",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &Config::default()
+            ),
             Response::NotFound
         );
 
@@ -394,6 +475,7 @@ mod tests {
                 "rainy-no-name.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -403,6 +485,7 @@ mod tests {
                 "rainy-no-network-mode.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -413,7 +496,12 @@ mod tests {
             "rainy-network-mode-container.docker",
         ] {
             assert_eq!(
-                get_host_by_name_with_provider(name, AddressFamily::IPv4, &mock_provider),
+                get_host_by_name_with_provider(
+                    name,
+                    AddressFamily::IPv4,
+                    &mock_provider,
+                    &Config::default()
+                ),
                 Response::NotFound
             );
         }
@@ -423,6 +511,7 @@ mod tests {
                 "rainy-zero-networks.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -432,6 +521,7 @@ mod tests {
                 "rainy-no-networks.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -441,6 +531,7 @@ mod tests {
                 "rainy-network-not-exists.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -450,6 +541,7 @@ mod tests {
                 "rainy-ip-address-empty.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -459,6 +551,7 @@ mod tests {
                 "rainy-no-ip-address.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -468,6 +561,7 @@ mod tests {
                 "rainy-unparseable-ip-address.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -477,6 +571,7 @@ mod tests {
                 "rainy-no-id.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Unavail
         );
@@ -487,6 +582,7 @@ mod tests {
                 "my-service.docker",
                 AddressFamily::IPv4,
                 &mock_provider,
+                &Config::default(),
             ),
             Response::Success(Host {
                 name: "sunny-alias-lookup.docker".to_string(),
@@ -497,6 +593,130 @@ mod tests {
                 ],
                 addresses: Addresses::V4(vec![Ipv4Addr::new(172, 29, 0, 3)]),
             })
+        );
+
+        // Bare names (without suffix) are ignored unless enabled in the config
+        assert_eq!(
+            get_host_by_name_with_provider(
+                "sunny-default-bridge",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &Config::default(),
+            ),
+            Response::NotFound
+        );
+
+        let bare_names = Config { bare_names: true };
+
+        assert_eq!(
+            get_host_by_name_with_provider(
+                "sunny-default-bridge",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &bare_names,
+            ),
+            Response::Success(Host {
+                name: "sunny-default-bridge.docker".to_string(),
+                aliases: vec![
+                    "c0ffeec0ffee.docker".to_string(),
+                    "sunny-default-bridge".to_string(),
+                ],
+                addresses: Addresses::V4(vec![Ipv4Addr::new(172, 29, 0, 2)]),
+            })
+        );
+
+        assert_eq!(
+            get_host_by_name_with_provider(
+                "my-service",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &bare_names,
+            ),
+            Response::Success(Host {
+                name: "sunny-alias-lookup.docker".to_string(),
+                aliases: vec![
+                    "deadbeefdead.docker".to_string(),
+                    "my-service.docker".to_string(),
+                    "my-service-alias.docker".to_string(),
+                    "my-service".to_string(),
+                ],
+                addresses: Addresses::V4(vec![Ipv4Addr::new(172, 29, 0, 3)]),
+            })
+        );
+
+        // Never resolved without suffix, and never reach Docker (the mocks would see extra calls):
+        // empty names, names with dots (no subdomain fallback), and IPv6
+        for name in [
+            "",
+            "www.example.com",
+            "mega.very.sunny-default-bridge-container-subdomains-allowed",
+            "sunny-default-bridge.",
+        ] {
+            assert_eq!(
+                get_host_by_name_with_provider(
+                    name,
+                    AddressFamily::IPv4,
+                    &mock_provider,
+                    &bare_names
+                ),
+                Response::NotFound
+            );
+        }
+
+        assert_eq!(
+            get_host_by_name_with_provider(
+                "sunny-default-bridge",
+                AddressFamily::IPv6,
+                &mock_provider,
+                &bare_names,
+            ),
+            Response::NotFound
+        );
+
+        // Names with suffix keep working the same with bare names enabled
+        assert_eq!(
+            get_host_by_name_with_provider(
+                "rainy-404.docker",
+                AddressFamily::IPv4,
+                &mock_provider,
+                &bare_names,
+            ),
+            Response::NotFound
+        );
+    }
+
+    #[test]
+    fn test_config_parse() {
+        assert_eq!(Config::parse(""), Config { bare_names: false });
+
+        for value in ["true", "True", "1"] {
+            assert_eq!(
+                Config::parse(&format!("bare_names = {value}")),
+                Config { bare_names: true }
+            );
+        }
+
+        for value in ["false", "0", "yes", ""] {
+            assert_eq!(
+                Config::parse(&format!("bare_names = {value}")),
+                Config { bare_names: false }
+            );
+        }
+
+        assert_eq!(
+            Config::parse("# comment\n\n  bare_names=true  \nunknown_key = 1\nmalformed line\n"),
+            Config { bare_names: true }
+        );
+
+        assert_eq!(
+            Config::parse("# bare_names = true\n"),
+            Config { bare_names: false }
+        );
+
+        // Last occurrence wins
+        assert_eq!(
+            Config::parse("bare_names = true\nbare_names = false\n"),
+            Config { bare_names: false }
         );
     }
 
@@ -518,12 +738,13 @@ mod tests {
 
         let _version_mock = server
             .mock("GET", "/version")
-            .expect(17)
+            .expect(20)
             .with_body_from_file("tests/resources/v1.44/version.body")
             .create();
 
         let _inspect_mock_sunny_default_bridge = server
             .mock("GET", "/v1.44/containers/sunny-default-bridge/json")
+            .expect(2)
             .with_body_from_file("tests/resources/v1.44/containers/sunny-default-bridge/json.body")
             .create();
 
@@ -541,6 +762,7 @@ mod tests {
 
         let _inspect_mock_rainy_404 = server
             .mock("GET", "/v1.44/containers/rainy-404/json")
+            .expect(2)
             .with_status(404)
             .with_body_from_file("tests/resources/v1.44/containers/rainy-404/json.body")
             .create();
@@ -628,6 +850,7 @@ mod tests {
 
         let _inspect_mock_my_service_404 = server
             .mock("GET", "/v1.44/containers/my-service/json")
+            .expect(2)
             .with_status(404)
             .with_body(r#"{"message":"No such container: my-service"}"#)
             .create();

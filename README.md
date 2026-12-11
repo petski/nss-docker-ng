@@ -44,6 +44,27 @@ $ getent hosts foo.my-app-with-subdomains.docker
 $ docker stop my-app-with_subdomains
 ```
 
+# Bare names (without `.docker`)
+
+By default only names ending in `.docker` are resolved. To also resolve plain container names, network aliases and IDs, opt in via `/etc/nss-docker-ng.conf`:
+
+```
+# /etc/nss-docker-ng.conf
+bare_names = true
+```
+
+```
+$ getent hosts my-app
+172.17.0.4      my-app.docker 04e8b7ccf621.docker my-app
+```
+
+Only single-label names (no dots) are resolved this way, so `foo.my-app` is not matched by the subdomain behavior; use `foo.my-app.docker` for that. The file is read on every lookup, so changes apply immediately.
+
+With this enabled, every single-label lookup that reaches `docker_ng` queries the Docker socket. If no container matches, the plugin also lists and inspects all running containers to look for a matching alias. A container named like a host on your network (`db`, `printer`, ...) can shadow it. Choose the position in `/etc/nsswitch.conf` accordingly:
+
+- `hosts: files docker_ng dns`: containers win over DNS. Single-label lookups are slower.
+- `hosts: files dns docker_ng`: DNS wins, so containers are only used when DNS has no answer. Depending on your search domains, that can take a while for single-label names.
+
 # Installation instructions
 
 ## Binary install
